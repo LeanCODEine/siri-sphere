@@ -1,0 +1,461 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+<title>Siri Sphere</title>
+<style>
+  *{margin:0;padding:0;box-sizing:border-box}
+  body{background:#000;overflow:hidden;width:100vw;height:100vh;touch-action:none;-webkit-tap-highlight-color:transparent}
+  canvas{display:block;width:100%;height:100%}
+  #hint{position:fixed;bottom:32px;left:50%;transform:translateX(-50%);color:rgba(255,255,255,.25);font:13px/1 -apple-system,BlinkMacSystemFont,'SF Pro',sans-serif;letter-spacing:.5px;pointer-events:none;transition:opacity .8s}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="hint">tap to enable microphone</div>
+<script>
+const canvas = document.getElementById('c');
+const gl = canvas.getContext('webgl', { alpha: false, antialias: false });
+if (!gl) { document.body.innerHTML = '<p style="color:#fff;padding:40px">WebGL not supported</p>'; throw 0; }
+
+let isActive = false, activation = 0, time = 0, actPhase = 0, voicePhase = 0;
+let micActive = false, audioVolume = 0, smoothVolume = 0;
+let audioCtx = null, analyser = null, dataArray = null, freqArray = null;
+
+const VS = `attribute vec2 p;void main(){gl_Position=vec4(p,0,1);}`;
+
+const FS = `
+precision highp float;
+uniform vec2 uR;
+uniform float uT, uA, uV, uAP, uVP;
+
+#define PI 3.14159265
+
+mat3 rotY(float a){float c=cos(a),s=sin(a);return mat3(c,0,s, 0,1,0, -s,0,c);}
+
+float liquidDisp(vec3 n, float t, float act) {
+  float tt = t * .3 + uAP * 1.1;
+  float vBoost = 1. + uV * 2.5;
+  float d = sin(n.x*2. + n.y*1.5 + tt*.4) * sin(n.z*1.8 - tt*.3) * mix(.025, .12, act) * vBoost;
+  d += (sin(n.x*3.5 - n.z*2. + tt*.7) * sin(n.y*3. + tt*.5)
+      + sin(n.y*2.8 + n.x*1.5 - tt*.6)) * mix(.012, .065, act) * vBoost;
+  d += sin(tt * .8) * mix(.015, .05, act);
+  d += sin(tt * 3.5) * mix(0., .03, act) * (1. + uV * 1.5);
+  d += sin(tt * 5.7) * mix(0., .018, act) * (1. + uV * 1.5);
+  return d;
+}
+
+vec3 aurora(vec3 p, float t) {
+  float tt = t * .1 + uAP * .4;
+
+  float s = length(p);
+  vec3 a = normalize(cos(vec3(0., 2., 4.) - tt * .5 + s * .25));
+  p = dot(a, p) * a - cross(a, p);
+  s = length(p);
+
+  float d1 = abs(dot(p, sin(p * .8).yzx));
+
+  vec3 a2 = normalize(cos(vec3(0., 2., 4.) - tt * .3 + s * .4 + 1.5));
+  vec3 p2 = dot(a2, p) * a2 - cross(a2, p);
+  float d2 = abs(dot(p2, sin(p2 * 1.1).yzx));
+
+  float glow = 1. / (1. + d1 * d1 * 8.) + .5 / (1. + d2 * d2 * 12.);
+  glow *= smoothstep(1.5, 0., s);
+
+  vec3 col = vec3(.15, .05, .4);
+  col += vec3(.2, .1, .3) * max(cos(p.x * .5 + vec3(3.6, 4.8, 5.5)), 0.);
+  col += vec3(.05, .12, .22) * max(cos(p.y * .4 + vec3(4.1, 5.0, 5.3) + tt * .15), 0.);
+
+  col = mix(col, col + vec3(.12, .0, .06), uA * .4);
+  return col * glow * (1. + uV * .6);
+}
+
+void main() {
+  vec2 uv = (gl_FragCoord.xy - uR * .5) / min(uR.x, uR.y);
+
+  mat3 rot = rotY(uT * .08 + uAP * .17);
+
+  vec3 ro = vec3(0, 0, 3.2);
+  vec3 rd = normalize(vec3(uv, -1.8));
+
+  float breath = sin(uT * 1.2) * .006 * (1. + uA * .5);
+  float voicePulse = uV * .035;
+  float sphereR = .55 + breath + voicePulse;
+  float bV = dot(ro, rd);
+  float cV = dot(ro, ro) - sphereR * sphereR;
+  float disc = bV * bV - cV;
+
+  vec3 result = vec3(0.);
+  float frontT = 1e5;
+
+  if (disc < 0.) {
+    result = vec3(0.);
+    float gd = sqrt(-disc);
+    float haloSpread = 8. - uV * 3.;
+    float halo = exp(-gd * gd * haloSpread) * mix(.12, .5 + uV * .25, uA);
+    result += mix(vec3(.30, .08, .45), vec3(.55, .15, .55), uA) * halo;
+    float bgR = length(uv);
+    result += vec3(.8, .75, 1.) * exp(-bgR * bgR * (14. - uV * 4.)) * mix(.04, .18 + uV * .08, uA);
+  } else {
+    float sqD = sqrt(disc);
+    float tNear = -bV - sqD;
+    float tFar  = -bV + sqD;
+    frontT = tNear;
+
+    vec3 pFront = ro + rd * tNear;
+    vec3 N = normalize(pFront);
+    vec3 V = normalize(ro - pFront);
+    vec3 Nr = rot * N;
+
+    float eps = .015;
+    vec3 t1 = normalize(cross(N, vec3(0, 1, .01)));
+    vec3 t2 = cross(N, t1);
+    float dC = liquidDisp(Nr, uT, uA);
+    float d1 = liquidDisp(rot * normalize(N + t1 * eps), uT, uA);
+    float d2 = liquidDisp(rot * normalize(N + t2 * eps), uT, uA);
+    float bumpStr = mix(.12, .25, uA);
+    vec3 bumpN = normalize(N + (t1 * (d1 - dC) + t2 * (d2 - dC)) / eps * bumpStr);
+
+    float fres = pow(1. - max(dot(bumpN, V), 0.), 2.8);
+    float surfAlpha = mix(.05, .3, fres) * (1. - uV * .3);
+
+    float ang = atan(Nr.z, Nr.x);
+    float yN = Nr.y;
+    float sBase = uT * .15 + uAP * .5;
+    float f1 = sin(ang * 2. + yN * 2.5 + sBase * 1.2) * .5 + .5;
+    float f2 = sin(ang * 1.3 - yN * 3. + sBase * .85 + 2.1) * .5 + .5;
+    float f3 = sin(yN * 4. + ang * .7 + sBase * 1.5 + 1.) * .5 + .5;
+    vec3 surfCol = vec3(.32, .06, .50);
+    surfCol = mix(surfCol, vec3(.52, .10, .44), f1 * .5);
+    surfCol = mix(surfCol, vec3(.22, .08, .55), f2 * .4);
+    surfCol = mix(surfCol, vec3(.42, .08, .48), f3 * .3);
+    surfCol *= 1. + uA * .2;
+
+    vec3 L = normalize(vec3(.4, .7, .5));
+    vec3 H = normalize(L + V);
+    float spec = pow(max(dot(bumpN, H), 0.), 120.) * (1.1 + uV * .6);
+    vec3 L2 = normalize(vec3(-.3, -.2, .6));
+    spec += pow(max(dot(bumpN, normalize(L2 + V)), 0.), 80.) * (.35 + uV * .25);
+
+    vec3 rimCol = mix(vec3(.30, .07, .45), vec3(.50, .12, .50), uA);
+    float rimStr = fres * mix(.4, 1. + uV * .5, uA);
+    vec3 surface = surfCol * .45 + spec * vec3(.6, .5, .82) + rimCol * rimStr;
+
+    float pathLen = tFar - tNear;
+    vec3 interior = vec3(0.);
+    vec3 chipTint = vec3(0.);
+    vec3 rimGrad = vec3(0.);
+    float petalBase = uT * .7 + uAP * 1.1;
+
+    for (int i = 0; i < 5; i++) {
+      float fi = float(i);
+
+      float mxR;
+      if (fi < 1.) mxR = .55;
+      else if (fi < 2.) mxR = .52;
+      else if (fi < 3.) mxR = .50;
+      else if (fi < 4.) mxR = .48;
+      else mxR = .45;
+
+      float kk;
+      if (fi < 1.) kk = .5;
+      else if (fi < 2.) kk = .6;
+      else if (fi < 3.) kk = .7;
+      else if (fi < 4.) kk = .8;
+      else kk = .9;
+
+      mxR *= 1. + uV * .18 * sin(uVP * 3. + fi * 1.5);
+
+      float ownT = petalBase * (.15 + fi * .07);
+      float voiceExtra = uVP * (2.0 + fi * .6);
+      float wobAmp = .15 + uV * .15;
+      float axTheta = fi * 1.2566 + .78 + sin(ownT * .35 + voiceExtra * .8 + fi * 2.1) * wobAmp;
+      float axPhi = .65 + fi * .30 + cos(ownT * .25 + voiceExtra * .7 + fi * 1.8) * wobAmp;
+      vec3 axisDir = normalize(vec3(sin(axPhi)*cos(axTheta), cos(axPhi), sin(axPhi)*sin(axTheta)));
+
+      float voiceTwist = voiceExtra * 1.4 + sin(voiceExtra * .3 + fi * 2.) * uV * 1.5;
+      float twist = ownT * (.7 + fi * .15) + voiceTwist + fi * 1.2566;
+      float ct = cos(twist), st = sin(twist);
+      vec3 refV;
+      if (fi < 1.) refV = vec3(0., 0., 1.);
+      else if (fi < 2.) refV = vec3(1., 0., 0.);
+      else if (fi < 3.) refV = vec3(0., 0., 1.);
+      else if (fi < 4.) refV = vec3(0., 1., 0.);
+      else refV = vec3(0., 1., 0.);
+      vec3 tRaw = normalize(cross(axisDir, refV));
+      vec3 bRaw = cross(axisDir, tRaw);
+      vec3 cRv = tRaw * ct + bRaw * st;
+      vec3 cUv = -tRaw * st + bRaw * ct;
+      vec3 cN = axisDir;
+
+      float pDist = abs(dot(pFront, cN));
+      float prox = exp(-pDist * pDist * 16.);
+
+      vec3 petalCol;
+      if (fi < 1.) petalCol = vec3(.55, .10, .52);
+      else if (fi < 2.) petalCol = vec3(.28, .06, .62);
+      else if (fi < 3.) petalCol = vec3(.62, .14, .42);
+      else if (fi < 4.) petalCol = vec3(.20, .08, .55);
+      else petalCol = vec3(.45, .10, .58);
+
+      rimGrad += petalCol * prox * .4;
+
+      float a1 = dot(ro, cRv), b1 = dot(rd, cRv);
+      float a2 = dot(ro, cUv), b2 = dot(rd, cUv);
+      float a3 = dot(ro, cN),  b3 = dot(rd, cN);
+
+      float qA = kk * (b1*b1 - b2*b2);
+      float qB = 2.*kk*(a1*b1 - a2*b2) - b3;
+      float qC = kk*(a1*a1 - a2*a2) - a3;
+
+      float tp = -1.;
+      float tp2 = -1.;
+      if (abs(qA) > .0001) {
+        float disc2 = qB*qB - 4.*qA*qC;
+        if (disc2 >= 0.) {
+          float sq2 = sqrt(disc2);
+          float r1 = (-qB - sq2) / (2.*qA);
+          float r2 = (-qB + sq2) / (2.*qA);
+          if (r1 >= tNear && r1 <= tFar) tp = r1;
+          if (r2 >= tNear && r2 <= tFar) tp2 = r2;
+          if (tp < 0. && tp2 > 0.) { tp = tp2; tp2 = -1.; }
+        }
+      } else if (abs(qB) > .0001) {
+        float r1 = -qC / qB;
+        if (r1 >= tNear && r1 <= tFar) tp = r1;
+      }
+
+      for (int side = 0; side < 2; side++) {
+        float tHit = side == 0 ? tp : tp2;
+        if (tHit < 0.) continue;
+        float sideFade = side == 0 ? 1. : .6;
+
+        vec3 hp = ro + rd * tHit;
+        float hpR = length(hp);
+        if (hpR < sphereR * .95) {
+          float lu = a1 + tHit * b1;
+          float lv = a2 + tHit * b2;
+          float cDist = length(vec2(lu, lv));
+
+          if (cDist < mxR * 1.5) {
+            vec3 dSdu = cRv + 2.*kk*lu*cN;
+            vec3 dSdv = cUv - 2.*kk*lv*cN;
+            vec3 sN = normalize(cross(dSdu, dSdv));
+            if (dot(sN, rd) > 0.) sN = -sN;
+
+            float NdV = abs(dot(sN, -rd));
+            float fresnel = pow(1. - NdV, 4.5) * .95 + .05;
+            vec3 lDir = normalize(vec3(.3, .8, .4));
+            vec3 lDir2 = normalize(vec3(-.5, .3, -.6));
+            float spec1 = pow(max(dot(reflect(-lDir, sN), -rd), 0.), 64.) * .5;
+            float spec2 = pow(max(dot(reflect(-lDir2, sN), -rd), 0.), 48.) * .3;
+
+            float eFade = exp(-cDist * cDist / (mxR * mxR * .35));
+            float cFade = smoothstep(0., .05, cDist);
+            float edgeRing = exp(-pow(eFade - .15, 2.) * 80.) * 1.2;
+            vec3 glassBody = petalCol * .08 * NdV;
+            vec3 glassEdge = (petalCol * 1.2 + vec3(.4, .3, .5)) * fresnel;
+            vec3 glassSpec = vec3(.8, .75, .95) * (spec1 + spec2);
+            vec3 glassRim = (petalCol * 1.5 + vec3(.2)) * edgeRing;
+
+            vec3 glass = (glassBody + glassEdge + glassSpec + glassRim) * eFade * cFade * sideFade;
+            glass *= 1. + uA * .4 + uV * .8;
+
+            interior += glass;
+            chipTint += petalCol * fresnel * eFade * cFade * sideFade * .2;
+          }
+        }
+      }
+    }
+
+    vec3 corePos = ro + rd * (-bV);
+    float coreDist = length(corePos);
+    float coreGlow = exp(-coreDist * coreDist * 25.);
+    coreGlow *= mix(.7, .55, uA) * (1. + uV * .3);
+    interior += vec3(1., .95, 1.) * coreGlow;
+
+    surface += chipTint * fres * mix(.5, 1.8, uA);
+    surface += rimGrad * fres * mix(.5, 1.5, uA);
+    float shellMix = surfAlpha * (.4 - uV * .15);
+    result = interior * (1. - shellMix) + surface * surfAlpha;
+  }
+
+  result = result * (1. + result * .3) / (1. + result);
+  result = pow(result, vec3(1. / 2.2));
+  float lum = dot(result, vec3(.2126, .7152, .0722));
+  result = mix(vec3(lum), result, 1.3);
+
+  gl_FragColor = vec4(result, 1.);
+}
+`;
+
+const BLUR_F = `
+precision mediump float;
+uniform sampler2D uTx;
+uniform vec2 uD, uRs;
+void main(){
+  vec2 uv=gl_FragCoord.xy/uRs;
+  vec4 s=texture2D(uTx,uv)*.227027;
+  for(int i=1;i<5;i++){
+    float w=i==1?.1946:i==2?.1216:i==3?.0541:.0162;
+    vec2 o=uD*float(i)*2.5/uRs;
+    s+=(texture2D(uTx,uv+o)+texture2D(uTx,uv-o))*w;
+  }
+  gl_FragColor=s;
+}`;
+
+const COMP_F = `
+precision mediump float;
+uniform sampler2D uSc,uBl;
+uniform vec2 uRs;
+uniform float uAc;
+void main(){
+  vec2 uv=gl_FragCoord.xy/uRs;
+  vec3 s=texture2D(uSc,uv).rgb;
+  vec3 b=texture2D(uBl,uv).rgb;
+  vec3 c=s+b*mix(.35,.65,uAc);
+  vec2 v=uv-.5;
+  c*=1.-dot(v,v)*.35;
+  gl_FragColor=vec4(c,1);
+}`;
+
+function mkS(t,s){const o=gl.createShader(t);gl.shaderSource(o,s);gl.compileShader(o);if(!gl.getShaderParameter(o,gl.COMPILE_STATUS)){console.error(gl.getShaderInfoLog(o));return null}return o}
+function mkP(v,f){const p=gl.createProgram();gl.attachShader(p,mkS(gl.VERTEX_SHADER,v));gl.attachShader(p,mkS(gl.FRAGMENT_SHADER,f));gl.linkProgram(p);if(!gl.getProgramParameter(p,gl.LINK_STATUS))console.error(gl.getProgramInfoLog(p));return p}
+
+const mainP=mkP(VS,FS);
+const blurP=mkP(VS,BLUR_F);
+const compP=mkP(VS,COMP_F);
+
+const mL={a:gl.getAttribLocation(mainP,'p'),r:gl.getUniformLocation(mainP,'uR'),t:gl.getUniformLocation(mainP,'uT'),act:gl.getUniformLocation(mainP,'uA'),vol:gl.getUniformLocation(mainP,'uV'),ap:gl.getUniformLocation(mainP,'uAP'),vp:gl.getUniformLocation(mainP,'uVP')};
+const bL={a:gl.getAttribLocation(blurP,'p'),tx:gl.getUniformLocation(blurP,'uTx'),dir:gl.getUniformLocation(blurP,'uD'),res:gl.getUniformLocation(blurP,'uRs')};
+const cL={a:gl.getAttribLocation(compP,'p'),sc:gl.getUniformLocation(compP,'uSc'),bl:gl.getUniformLocation(compP,'uBl'),res:gl.getUniformLocation(compP,'uRs'),act:gl.getUniformLocation(compP,'uAc')};
+
+const qB=gl.createBuffer();
+gl.bindBuffer(gl.ARRAY_BUFFER,qB);
+gl.bufferData(gl.ARRAY_BUFFER,new Float32Array([-1,-1,1,-1,-1,1,1,1]),gl.STATIC_DRAW);
+function quad(attr){gl.bindBuffer(gl.ARRAY_BUFFER,qB);gl.enableVertexAttribArray(attr);gl.vertexAttribPointer(attr,2,gl.FLOAT,false,0,0);gl.drawArrays(gl.TRIANGLE_STRIP,0,4)}
+
+function mkFBO(w,h){
+  const t=gl.createTexture();gl.bindTexture(gl.TEXTURE_2D,t);
+  gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,w,h,0,gl.RGBA,gl.UNSIGNED_BYTE,null);
+  gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MAG_FILTER,gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_S,gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_T,gl.CLAMP_TO_EDGE);
+  const f=gl.createFramebuffer();gl.bindFramebuffer(gl.FRAMEBUFFER,f);
+  gl.framebufferTexture2D(gl.FRAMEBUFFER,gl.COLOR_ATTACHMENT0,gl.TEXTURE_2D,t,0);
+  gl.bindFramebuffer(gl.FRAMEBUFFER,null);
+  return{f,t,w,h};
+}
+
+let W,H,sFBO,b1FBO,b2FBO;
+function resize(){
+  const d=Math.min(devicePixelRatio||1,1.5);
+  W=canvas.width=Math.round(canvas.clientWidth*d);
+  H=canvas.height=Math.round(canvas.clientHeight*d);
+  sFBO=mkFBO(W,H);b1FBO=mkFBO(W>>1,H>>1);b2FBO=mkFBO(W>>1,H>>1);
+}
+resize();
+window.addEventListener('resize',resize);
+
+async function initMic() {
+  if (micActive) return;
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+    const source = audioCtx.createMediaStreamSource(stream);
+    analyser = audioCtx.createAnalyser();
+    analyser.fftSize = 512;
+    analyser.smoothingTimeConstant = 0.4;
+    source.connect(analyser);
+    dataArray = new Uint8Array(analyser.fftSize);
+    freqArray = new Uint8Array(analyser.frequencyBinCount);
+    micActive = true;
+    isActive = true;
+    document.getElementById('hint').style.opacity = '0';
+  } catch(e) {
+    console.warn('Microphone access denied:', e);
+    isActive = !isActive;
+    document.getElementById('hint').textContent = 'mic denied — tap to toggle';
+    document.getElementById('hint').style.opacity = isActive ? '0' : '1';
+  }
+}
+
+function getVolume() {
+  if (!analyser || !dataArray) return 0;
+
+  analyser.getByteFrequencyData(freqArray);
+  const bins = freqArray.length;
+  let voiceEnergy = 0, presenceEnergy = 0, totalEnergy = 0;
+  for (let i = 0; i < bins; i++) {
+    const val = freqArray[i] / 255;
+    totalEnergy += val;
+    if (i >= 2 && i <= 25) voiceEnergy += val;
+    if (i > 25 && i <= 100) presenceEnergy += val;
+  }
+
+  const weighted = (voiceEnergy / 24 * 0.7 + presenceEnergy / 75 * 0.3);
+  const norm = Math.min(weighted / 0.25, 1.0);
+  return Math.pow(norm, 1.5);
+}
+
+canvas.addEventListener('click', initMic);
+canvas.addEventListener('touchstart', e => { e.preventDefault(); initMic(); }, { passive: false });
+
+let prev=performance.now();
+function frame(now){
+  requestAnimationFrame(frame);
+  const dt=Math.min((now-prev)/1e3,.05);prev=now;time+=dt;
+
+  audioVolume = getVolume();
+  if (audioVolume > smoothVolume) {
+    smoothVolume += (audioVolume - smoothVolume) * dt * 4;
+  } else {
+    smoothVolume += (audioVolume - smoothVolume) * dt * 1.5;
+  }
+  if (smoothVolume < 0.015) smoothVolume = 0;
+  smoothVolume = Math.max(0, Math.min(1, smoothVolume));
+
+  const target = micActive ? (0.25 + smoothVolume * 0.75) : (isActive ? 1 : 0);
+  activation += (target - activation) * dt * (micActive ? 5 : 1.2);
+  actPhase += dt * activation;
+  voicePhase += dt * smoothVolume;
+
+  gl.bindFramebuffer(gl.FRAMEBUFFER,sFBO.f);
+  gl.viewport(0,0,W,H);
+  gl.useProgram(mainP);
+  const wrappedTime = time % 628.318;
+  const wrappedActPhase = actPhase % 628.318;
+  const wrappedVoicePhase = voicePhase % 628.318;
+  gl.uniform2f(mL.r,W,H);gl.uniform1f(mL.t,wrappedTime);gl.uniform1f(mL.act,activation);gl.uniform1f(mL.vol,smoothVolume);gl.uniform1f(mL.ap,wrappedActPhase);gl.uniform1f(mL.vp,wrappedVoicePhase);
+  quad(mL.a);
+
+
+  gl.bindFramebuffer(gl.FRAMEBUFFER,b1FBO.f);
+  gl.viewport(0,0,b1FBO.w,b1FBO.h);
+  gl.useProgram(blurP);
+  gl.activeTexture(gl.TEXTURE0);gl.bindTexture(gl.TEXTURE_2D,sFBO.t);
+  gl.uniform1i(bL.tx,0);gl.uniform2f(bL.dir,1,0);gl.uniform2f(bL.res,b1FBO.w,b1FBO.h);
+  quad(bL.a);
+
+
+  gl.bindFramebuffer(gl.FRAMEBUFFER,b2FBO.f);
+  gl.viewport(0,0,b2FBO.w,b2FBO.h);
+  gl.activeTexture(gl.TEXTURE0);gl.bindTexture(gl.TEXTURE_2D,b1FBO.t);
+  gl.uniform2f(bL.dir,0,1);
+  quad(bL.a);
+
+
+  gl.bindFramebuffer(gl.FRAMEBUFFER,null);
+  gl.viewport(0,0,W,H);
+  gl.useProgram(compP);
+  gl.activeTexture(gl.TEXTURE0);gl.bindTexture(gl.TEXTURE_2D,sFBO.t);gl.uniform1i(cL.sc,0);
+  gl.activeTexture(gl.TEXTURE1);gl.bindTexture(gl.TEXTURE_2D,b2FBO.t);gl.uniform1i(cL.bl,1);
+  gl.uniform2f(cL.res,W,H);gl.uniform1f(cL.act,activation);
+  quad(cL.a);
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
